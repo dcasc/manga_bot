@@ -11,10 +11,11 @@ import time
 from itertools import count
 from typing import TypedDict
 
+from telebot import asyncio_helper
 from telebot.async_telebot import AsyncTeleBot
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import BOT_TOKEN
+from config import BOT_TOKEN, PROXY_URL
 from gemini_service import analyze_image_deep, extract_text_only
 
 logging.basicConfig(level=logging.INFO)
@@ -184,12 +185,18 @@ def _add_buttons_in_rows(
         index += row_size
 
 
+def _configure_telegram_proxy() -> None:
+    if PROXY_URL:
+        asyncio_helper.proxy = PROXY_URL
+
+
 async def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError(
             "Не задан BOT_TOKEN. Укажите его в переменных окружения или файле .env."
         )
 
+    _configure_telegram_proxy()
     bot = AsyncTeleBot(BOT_TOKEN)
     bot_info = await bot.get_me()
     if not bot_info.username:
