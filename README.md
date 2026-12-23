@@ -75,6 +75,7 @@
    - `BOT_TOKEN` — токен Telegram-бота, созданного через [@BotFather](https://t.me/BotFather).
    - `GEMINI_API_KEY` — ключ Gemini API из [Google AI Studio](https://aistudio.google.com/app/apikey).
    - `GEMINI_MODEL` — модель Gemini; по умолчанию `gemini-3.5-flash-lite`.
+   - `PROXY_URL` — необязательный URL HTTP-прокси, например `http://proxy.server:3128` (можно оставить пустым).
 
    Не публикуйте `.env` и не добавляйте его в Git.
 

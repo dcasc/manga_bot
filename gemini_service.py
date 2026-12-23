@@ -8,7 +8,7 @@ import threading
 from google import genai
 from google.genai import types
 
-from config import GEMINI_API_KEY, GEMINI_MODEL
+from config import GEMINI_API_KEY, GEMINI_MODEL, PROXY_URL
 
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,12 @@ _CLIENT = None
 _CLIENT_LOCK = threading.Lock()
 
 
+def _configure_http_proxy() -> None:
+    if PROXY_URL:
+        os.environ["HTTP_PROXY"] = PROXY_URL
+        os.environ["HTTPS_PROXY"] = PROXY_URL
+
+
 def _get_client():
     global _CLIENT
 
@@ -31,6 +37,7 @@ def _get_client():
     if _CLIENT is None:
         with _CLIENT_LOCK:
             if _CLIENT is None:
+                _configure_http_proxy()
                 _CLIENT = genai.Client(api_key=GEMINI_API_KEY)
     return _CLIENT
 

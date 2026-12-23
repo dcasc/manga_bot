@@ -1,8 +1,11 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+
+from telebot import asyncio_helper
 
 import bot
 import build_glossary
@@ -59,6 +62,21 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertIn("呪具 (Арсенал) — Проклятое орудие", prompt)
         self.assertIn("メカ丸 (Персонажи) — Мехамару", prompt)
 
+    def test_configured_proxy_is_applied_before_gemini_client_creation(self):
+        proxy_url = "http://proxy.server:3128"
+        with (
+            patch.object(gemini_service, "_CLIENT", None),
+            patch.object(gemini_service, "PROXY_URL", proxy_url),
+            patch.object(gemini_service, "GEMINI_API_KEY", "test-key"),
+            patch.dict(os.environ),
+            patch("gemini_service.genai.Client") as client_factory,
+        ):
+            gemini_service._get_client()
+
+            self.assertEqual(os.environ["HTTP_PROXY"], proxy_url)
+            self.assertEqual(os.environ["HTTPS_PROXY"], proxy_url)
+            client_factory.assert_called_once_with(api_key="test-key")
+
 
 class CategorizedGlossaryTests(unittest.TestCase):
     def test_all_original_terms_are_in_the_two_initial_categories(self):
@@ -109,6 +127,16 @@ class CategorizedGlossaryTests(unittest.TestCase):
 
 
 class BotCommandTests(unittest.TestCase):
+    def test_configured_proxy_is_applied_to_telegram_helper(self):
+        proxy_url = "http://proxy.server:3128"
+        original_proxy = asyncio_helper.proxy
+        try:
+            with patch.object(bot, "PROXY_URL", proxy_url):
+                bot._configure_telegram_proxy()
+            self.assertEqual(asyncio_helper.proxy, proxy_url)
+        finally:
+            asyncio_helper.proxy = original_proxy
+
     def test_deep_command_accepts_its_username_mention(self):
         self.assertEqual(
             bot._parse_bot_command("/deep@MangaBot", "mangabot"),
