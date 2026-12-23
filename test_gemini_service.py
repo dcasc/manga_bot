@@ -1,0 +1,133 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import bot
+import build_glossary
+import gemini_service
+
+
+class ResourceExhausted(Exception):
+    pass
+
+
+class GeminiServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        gemini_service._CLIENT = self.client
+        self.client.models.generate_content.return_value.text = "EMPTY"
+
+    def tearDown(self):
+        gemini_service._CLIENT = None
+
+    def test_extract_text_only_maps_empty_sentinel_to_empty_string(self):
+        self.assertEqual(gemini_service.extract_text_only(b"image"), "")
+        request = self.client.models.generate_content.call_args.kwargs
+        self.assertEqual(request["model"], gemini_service.GEMINI_MODEL)
+        self.assertIn("верни строго слово EMPTY", request["contents"][0])
+
+    def test_rate_limit_returns_user_facing_message(self):
+        self.client.models.generate_content.side_effect = ResourceExhausted()
+
+        result = gemini_service.extract_text_only(b"image")
+
+        self.assertEqual(result, gemini_service.RATE_LIMIT_MESSAGE)
+
+    def test_deep_analysis_uses_latest_glossary_contents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            glossary_path = Path(directory) / "glossary.json"
+            glossary_path.write_text(
+                json.dumps(
+                    {
+                        "Арсенал": {"呪具": "Проклятое орудие"},
+                        "Персонажи": {"メカ丸": "Мехамару"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            self.client.models.generate_content.return_value.text = "Разбор"
+            with patch.object(gemini_service, "_GLOSSARY_PATH", str(glossary_path)):
+                self.assertEqual(
+                    gemini_service.analyze_image_deep(b"image"),
+                    "Разбор",
+                )
+
+        prompt = self.client.models.generate_content.call_args.kwargs["contents"][0]
+        self.assertIn("呪具 (Арсенал) — Проклятое орудие", prompt)
+        self.assertIn("メカ丸 (Персонажи) — Мехамару", prompt)
+
+
+class CategorizedGlossaryTests(unittest.TestCase):
+    def test_all_original_terms_are_in_the_two_initial_categories(self):
+        glossary = bot.get_glossary()
+        self.assertEqual(set(glossary), {"Арсенал", "Персонажи"})
+        self.assertEqual(sum(len(terms) for terms in glossary.values()), 244)
+        all_terms = [
+            term for terms in glossary.values() for term in terms
+        ]
+        self.assertEqual(len(set(all_terms)), 244)
+        self.assertIn("呪具", glossary["Арсенал"])
+        self.assertIn("覚醒", glossary["Арсенал"])
+        self.assertIn("メカ丸", glossary["Персонажи"])
+        self.assertIn("呪いの王", glossary["Персонажи"])
+        self.assertIn(
+            ("呪具", "Проклятые орудия", "Арсенал"),
+            bot._filter_glossary("呪具"),
+        )
+        self.assertEqual(
+            bot._filter_glossary("呪具", "Персонажи"),
+            [],
+        )
+
+    def test_saving_glossary_keeps_nested_categories(self):
+        new_glossary = {"Персонажи": {"虎杖": "Итадори"}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "glossary.json"
+            with patch.object(bot, "GLOSSARY_PATH", str(path)):
+                bot._save_glossary(new_glossary)
+                self.assertEqual(
+                    json.loads(path.read_text(encoding="utf-8")),
+                    new_glossary,
+                )
+            bot.reload_glossary()
+
+    def test_build_tool_merges_terms_without_flattening_categories(self):
+        merged = build_glossary._merge_categorized_glossary(
+            {"Арсенал": {"呪具": "Старый перевод"}, "Персонажи": {}},
+            {"呪具": "Новый перевод", "新語": "Новое слово"},
+        )
+        self.assertEqual(
+            merged,
+            {
+                "Арсенал": {"呪具": "Новый перевод", "新語": "Новое слово"},
+                "Персонажи": {},
+            },
+        )
+
+
+class BotCommandTests(unittest.TestCase):
+    def test_deep_command_accepts_its_username_mention(self):
+        self.assertEqual(
+            bot._parse_bot_command("/deep@MangaBot", "mangabot"),
+            ("deep", ""),
+        )
+
+    def test_deep_command_rejects_another_bots_username(self):
+        self.assertIsNone(
+            bot._parse_bot_command("/deep@OtherBot", "mangabot")
+        )
+
+    def test_original_mode_detects_bot_mention(self):
+        self.assertTrue(
+            bot._mentions_bot("переведи это @MangaBot", "mangabot")
+        )
+        self.assertFalse(
+            bot._mentions_bot("переведи это @MangaBotExtra", "mangabot")
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
