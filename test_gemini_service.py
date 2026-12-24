@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -30,6 +31,7 @@ class GeminiServiceTests(unittest.TestCase):
         request = self.client.models.generate_content.call_args.kwargs
         self.assertEqual(request["model"], gemini_service.GEMINI_MODEL)
         self.assertIn("верни строго слово EMPTY", request["contents"][0])
+        self.assertIsInstance(request["contents"][1], gemini_service.types.Part)
 
     def test_rate_limit_returns_user_facing_message(self):
         self.client.models.generate_content.side_effect = ResourceExhausted()
@@ -59,8 +61,47 @@ class GeminiServiceTests(unittest.TestCase):
                 )
 
         prompt = self.client.models.generate_content.call_args.kwargs["contents"][0]
-        self.assertIn("呪具 (Арсенал) — Проклятое орудие", prompt)
-        self.assertIn("メカ丸 (Персонажи) — Мехамару", prompt)
+        self.assertIn("呪具 — Проклятое орудие", prompt)
+        self.assertIn("メカ丸 — Мехамару", prompt)
+
+    def test_text_analysis_uses_template_and_current_categorized_glossary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            glossary_path = Path(directory) / "glossary.json"
+            glossary_path.write_text(
+                json.dumps(
+                    {
+                        "Арсенал": {"呪具": "Проклятое орудие"},
+                        "Персонажи": {"虎杖": "Итадори"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            self.client.models.generate_content.return_value.text = "Разбор"
+            with patch.object(gemini_service, "_GLOSSARY_PATH", str(glossary_path)):
+                self.assertEqual(
+                    gemini_service.analyze_text_deep("  虎杖は呪具を持つ。  "),
+                    "Разбор",
+                )
+
+        contents = self.client.models.generate_content.call_args.kwargs["contents"]
+        prompt = contents[0]
+        self.assertEqual(contents[1], "虎杖は呪具を持つ。")
+        for heading in ("Оригинал", "Перевод", "Словарь", "Грамматика"):
+            self.assertIn(f"\n{heading}\n", prompt)
+        self.assertIn("Глоссарий (только если есть совпадения)", prompt)
+        self.assertIn("呪具 — Проклятое орудие", prompt)
+        self.assertIn("система Хепбёрна", prompt)
+        self.assertIn("ровно в 2–4 предложениях", prompt)
+
+    def test_deep_analysis_image_prompt_describes_scan_specific_furigana(self):
+        self.client.models.generate_content.return_value.text = "Разбор"
+
+        gemini_service.analyze_image_deep(b"\x89PNG\r\n\x1a\nimage")
+
+        contents = self.client.models.generate_content.call_args.kwargs["contents"]
+        self.assertIsInstance(contents[1], gemini_service.types.Part)
+        self.assertIn("нестандартная авторская фуригана катаканой", contents[0])
 
     def test_configured_proxy_is_applied_before_gemini_client_creation(self):
         proxy_url = "http://proxy.server:3128"
@@ -143,10 +184,96 @@ class BotCommandTests(unittest.TestCase):
             ("deep", ""),
         )
 
+    def test_deep_command_accepts_exact_underscored_telegram_username(self):
+        self.assertEqual(
+            bot._parse_bot_command("/deep@WorkerChan_bot", "WorkerChan_bot"),
+            ("deep", ""),
+        )
+        self.assertEqual(
+            bot._parse_bot_command(
+                "/deep@WorkerChan_bot 君には深海の血が",
+                "@workerchan_bot",
+            ),
+            ("deep", "君には深海の血が"),
+        )
+
+    def test_deep_command_ignores_zero_width_characters_after_mention(self):
+        self.assertEqual(
+            bot._parse_bot_command("/deep@WorkerChan_bot\u200b", "WorkerChan_bot"),
+            ("deep", ""),
+        )
+
     def test_deep_command_rejects_another_bots_username(self):
         self.assertIsNone(
             bot._parse_bot_command("/deep@OtherBot", "mangabot")
         )
+
+    def test_deep_request_accepts_text_argument_and_bot_mention(self):
+        message = SimpleNamespace(
+            text="/deep@MangaBot 君にはおそらく深海に暮らす",
+            reply_to_message=None,
+        )
+
+        self.assertEqual(
+            bot._resolve_deep_input(message, "mangabot"),
+            ("text", "君にはおそらく深海に暮らす"),
+        )
+
+    def test_deep_reply_accepts_underscored_bot_username(self):
+        replied_text = SimpleNamespace(
+            photo=None,
+            document=None,
+            media_group_id=None,
+            text="呪術師の血が流れている",
+            caption=None,
+        )
+        message = SimpleNamespace(
+            text="/deep@WorkerChan_bot",
+            reply_to_message=replied_text,
+        )
+
+        self.assertEqual(
+            bot._resolve_deep_input(message, "WorkerChan_bot"),
+            ("text", "呪術師の血が流れている"),
+        )
+
+    def test_deep_request_uses_replied_text_and_caption(self):
+        for attribute in ("text", "caption"):
+            replied = SimpleNamespace(
+                photo=None,
+                document=None,
+                media_group_id=None,
+                text=None,
+                caption=None,
+            )
+            setattr(replied, attribute, "  君には深海の血が  ")
+            message = SimpleNamespace(text="/deep", reply_to_message=replied)
+
+            self.assertEqual(
+                bot._resolve_deep_input(message, "mangabot"),
+                ("text", "君には深海の血が"),
+            )
+
+    def test_deep_request_prefers_replied_photo_over_text_argument(self):
+        replied_photo = SimpleNamespace(
+            photo=[SimpleNamespace(file_id="photo-id")],
+            document=None,
+            media_group_id=None,
+        )
+        message = SimpleNamespace(
+            text="/deep дополнительный текст",
+            reply_to_message=replied_photo,
+        )
+
+        self.assertEqual(
+            bot._resolve_deep_input(message, "mangabot"),
+            ("image", replied_photo),
+        )
+
+    def test_deep_request_returns_none_without_photo_or_text(self):
+        message = SimpleNamespace(text="/deep", reply_to_message=None)
+
+        self.assertIsNone(bot._resolve_deep_input(message, "mangabot"))
 
     def test_original_mode_detects_bot_mention(self):
         self.assertTrue(

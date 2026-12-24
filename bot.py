@@ -16,7 +16,7 @@ from telebot.async_telebot import AsyncTeleBot
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import BOT_TOKEN, PROXY_URL
-from gemini_service import analyze_image_deep, extract_text_only
+from gemini_service import analyze_image_deep, analyze_text_deep, extract_text_only
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -112,16 +112,22 @@ def _parse_bot_command(
     if not text:
         return None
 
-    parts = text.strip().split(maxsplit=1)
+    normalized_text = text.strip().strip("\u200b\u2060\ufeff")
+    parts = normalized_text.split(maxsplit=1)
     command_match = re.fullmatch(
         r"/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?",
-        parts[0],
+        parts[0].strip("\u200b\u2060\ufeff"),
     )
     if not command_match:
         return None
 
     mentioned_username = command_match.group(2)
-    if mentioned_username and mentioned_username.casefold() != username.casefold():
+    normalized_username = username.strip().lstrip("@").casefold()
+    if (
+        mentioned_username
+        and mentioned_username.strip().lstrip("@").casefold()
+        != normalized_username
+    ):
         return None
     arguments = parts[1].strip() if len(parts) > 1 else ""
     return command_match.group(1).casefold(), arguments
@@ -130,6 +136,31 @@ def _parse_bot_command(
 def _is_supported_bot_command(text: str | None, username: str) -> bool:
     parsed = _parse_bot_command(text, username)
     return parsed is not None and parsed[0] in BOT_COMMANDS
+
+
+def _resolve_deep_input(message, username: str) -> tuple[str, object] | None:
+    parsed = _parse_bot_command(getattr(message, "text", None), username)
+    if parsed is None or parsed[0] != "deep":
+        return None
+
+    replied_message = getattr(message, "reply_to_message", None)
+    if replied_message:
+        if replied_message.photo or _is_image_document(replied_message):
+            if getattr(replied_message, "media_group_id", None):
+                return None
+            return "image", replied_message
+
+        replied_text = (
+            getattr(replied_message, "text", None)
+            or getattr(replied_message, "caption", None)
+            or ""
+        ).strip()
+        if replied_text:
+            return "text", replied_text
+
+    if parsed[1]:
+        return "text", parsed[1]
+    return None
 
 
 def _save_glossary(glossary: dict[str, dict[str, str]]) -> None:
@@ -257,6 +288,39 @@ async def main() -> None:
             await bot.edit_message_text(
                 _fit_message(
                     f"Ошибка обработки изображения: {type(exc).__name__}: {exc}"
+                ),
+                chat_id=progress.chat.id,
+                message_id=progress.message_id,
+            )
+
+    async def process_deep_request(message) -> None:
+        deep_input = _resolve_deep_input(message, username)
+        if deep_input is None:
+            await bot.reply_to(
+                message,
+                "Отправь фото с подписью /deep, ответь /deep на фото или текст, "
+                "либо напиши: /deep твой_японский_текст",
+            )
+            return
+
+        input_type, value = deep_input
+        if input_type == "image":
+            await process_image_request(message, value, deep=True)
+            return
+
+        progress = await bot.reply_to(message, "⏳ Анализирую японский текст...")
+        try:
+            result = await asyncio.to_thread(analyze_text_deep, value)
+            await bot.edit_message_text(
+                _fit_message(result),
+                chat_id=progress.chat.id,
+                message_id=progress.message_id,
+            )
+        except Exception as exc:
+            logger.exception("Не удалось разобрать японский текст: %s", exc)
+            await bot.edit_message_text(
+                _fit_message(
+                    f"Ошибка обработки текста: {type(exc).__name__}: {exc}"
                 ),
                 chat_id=progress.chat.id,
                 message_id=progress.message_id,
@@ -610,18 +674,7 @@ async def main() -> None:
             )
             await bot.reply_to(message, _fit_message(text))
         elif command == "deep":
-            image_message = message.reply_to_message
-            if not image_message or not (
-                image_message.photo or _is_image_document(image_message)
-            ):
-                await bot.reply_to(
-                    message,
-                    "Ответь командой /deep на одиночное фото для полного разбора.",
-                )
-                return
-            if getattr(image_message, "media_group_id", None):
-                return
-            await process_image_request(message, image_message, deep=True)
+            await process_deep_request(message)
         elif command in {"help", "start"}:
             help_text = (
                 "Команды JJK:\n"
@@ -632,12 +685,14 @@ async def main() -> None:
                 "/delterm японский — удалить термин из глоссария\n"
                 "/list [запрос] — выбрать категорию и открыть список\n"
                 "/find слово — поиск по всем категориям\n"
-                "/deep — полный разбор фото (можно /deep@имя_бота)\n"
+                "/deep — полный разбор фото или японского текста "
+                "(можно /deep@имя_бота)\n"
                 "/help и /start — эта справка\n\n"
                 f"Оригинал: отправь одиночное фото с подписью @{username} "
                 f"или ответь на фото сообщением с упоминанием @{username}.\n"
-                "Полный разбор: добавь /deep в подпись к фото или ответь "
-                "командой /deep (либо /deep@имя_бота) на фото."
+                "Полный разбор: добавь /deep в подпись к фото, ответь "
+                "командой /deep (либо /deep@имя_бота) на фото или текст, "
+                "либо напиши текст после команды."
             )
             await bot.reply_to(message, help_text)
 
