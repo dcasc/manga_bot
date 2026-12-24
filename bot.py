@@ -11,6 +11,7 @@ import time
 from itertools import count
 from typing import TypedDict
 
+import aiohttp
 from telebot import asyncio_helper
 from telebot.async_telebot import AsyncTeleBot
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -20,6 +21,52 @@ from gemini_service import analyze_image_deep, analyze_text_deep, extract_text_o
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+asyncio_helper.REQUEST_TIMEOUT = 30
+asyncio_helper.READ_TIMEOUT = 30
+
+
+async def safe_call(
+    coro_func,
+    *args,
+    retries: int = 3,
+    delay: float = 1.0,
+    **kwargs,
+):
+    if retries < 1:
+        raise ValueError("retries должен быть не меньше 1.")
+
+    for attempt in range(retries):
+        try:
+            return await coro_func(*args, **kwargs)
+        except Exception as exc:
+            is_network_error = isinstance(
+                exc,
+                (aiohttp.ClientError, asyncio.TimeoutError),
+            )
+            error_details = f"{type(exc).__name__} {exc}".casefold()
+            is_proxy_or_timeout = (
+                "proxy" in error_details or "timeout" in error_details
+            )
+            if not (is_network_error or is_proxy_or_timeout):
+                raise
+            if attempt + 1 == retries:
+                logger.warning(
+                    "Вызов %s не прошёл после %s попыток (%s).",
+                    getattr(coro_func, "__name__", repr(coro_func)),
+                    retries,
+                    type(exc).__name__,
+                )
+                raise
+            logger.warning(
+                "Сетевая ошибка %s при вызове %s, повтор %s/%s через %.1f с.",
+                type(exc).__name__,
+                getattr(coro_func, "__name__", repr(coro_func)),
+                attempt + 1,
+                retries,
+                delay,
+            )
+            await asyncio.sleep(delay)
 
 
 class GlossaryListSession(TypedDict):
@@ -229,6 +276,21 @@ async def main() -> None:
 
     _configure_telegram_proxy()
     bot = AsyncTeleBot(BOT_TOKEN)
+
+    async def safe_delete(chat_id: int, message_id: int) -> None:
+        try:
+            await safe_call(
+                bot.delete_message,
+                chat_id=chat_id,
+                message_id=message_id,
+            )
+        except Exception:
+            logger.warning(
+                "Не удалось удалить сообщение %s в чате %s после повторов.",
+                message_id,
+                chat_id,
+            )
+
     bot_info = await bot.get_me()
     if not bot_info.username:
         raise RuntimeError("У бота не задано имя пользователя в Telegram.")
@@ -254,7 +316,7 @@ async def main() -> None:
         if last_request is not None:
             remaining = 4 - (now - last_request)
             if remaining > 0:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     f"⏳ Подожди ещё {math.ceil(remaining)} сек. "
                     "перед следующим запросом.",
@@ -264,10 +326,10 @@ async def main() -> None:
 
         file_id = _image_file_id(image_message)
         if not file_id:
-            await bot.reply_to(message, "Не удалось получить изображение.")
+            await safe_call(bot.reply_to, message, "Не удалось получить изображение.")
             return
 
-        progress = await bot.reply_to(message, "⏳ Анализирую изображение...")
+        progress = await safe_call(bot.reply_to, message, "⏳ Анализирую изображение...")
         try:
             file_info = await bot.get_file(file_id)
             image_bytes = await bot.download_file(file_info.file_path)
@@ -278,14 +340,14 @@ async def main() -> None:
                 if not result:
                     result = "Текст на изображении не обнаружен."
 
-            await bot.edit_message_text(
+            await safe_call(bot.edit_message_text,
                 _fit_message(result),
                 chat_id=progress.chat.id,
                 message_id=progress.message_id,
             )
         except Exception as exc:
             logger.exception("Не удалось обработать изображение: %s", exc)
-            await bot.edit_message_text(
+            await safe_call(bot.edit_message_text,
                 _fit_message(
                     f"Ошибка обработки изображения: {type(exc).__name__}: {exc}"
                 ),
@@ -296,7 +358,7 @@ async def main() -> None:
     async def process_deep_request(message) -> None:
         deep_input = _resolve_deep_input(message, username)
         if deep_input is None:
-            await bot.reply_to(
+            await safe_call(bot.reply_to,
                 message,
                 "Отправь фото с подписью /deep, ответь /deep на фото или текст, "
                 "либо напиши: /deep твой_японский_текст",
@@ -308,17 +370,17 @@ async def main() -> None:
             await process_image_request(message, value, deep=True)
             return
 
-        progress = await bot.reply_to(message, "⏳ Анализирую японский текст...")
+        progress = await safe_call(bot.reply_to, message, "⏳ Анализирую японский текст...")
         try:
             result = await asyncio.to_thread(analyze_text_deep, value)
-            await bot.edit_message_text(
+            await safe_call(bot.edit_message_text,
                 _fit_message(result),
                 chat_id=progress.chat.id,
                 message_id=progress.message_id,
             )
         except Exception as exc:
             logger.exception("Не удалось разобрать японский текст: %s", exc)
-            await bot.edit_message_text(
+            await safe_call(bot.edit_message_text,
                 _fit_message(
                     f"Ошибка обработки текста: {type(exc).__name__}: {exc}"
                 ),
@@ -481,10 +543,10 @@ async def main() -> None:
         if command == "addcat":
             category = " ".join(arguments.split())
             if not category:
-                await bot.reply_to(message, "Укажи название: /addcat Арсенал")
+                await safe_call(bot.reply_to, message, "Укажи название: /addcat Арсенал")
                 return
             if category in glossary:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     f"Категория «{category}» уже существует.",
                 )
@@ -495,19 +557,19 @@ async def main() -> None:
                 _save_glossary(updated)
             except (OSError, ValueError) as exc:
                 logger.exception("Не удалось создать категорию: %s", exc)
-                await bot.reply_to(message, f"Не удалось сохранить глоссарий: {exc}")
+                await safe_call(bot.reply_to, message, f"Не удалось сохранить глоссарий: {exc}")
                 return
-            await bot.reply_to(message, f"✅ Категория «{category}» создана.")
+            await safe_call(bot.reply_to, message, f"✅ Категория «{category}» создана.")
         elif command == "delcat":
             category = arguments.strip()
             if category not in glossary:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     f"Категория «{category}» не найдена.",
                 )
                 return
             if glossary[category]:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     f"В категории «{category}» ещё есть термины. "
                     "Сначала удалите их.",
@@ -519,12 +581,12 @@ async def main() -> None:
                 _save_glossary(updated)
             except (OSError, ValueError) as exc:
                 logger.exception("Не удалось удалить категорию: %s", exc)
-                await bot.reply_to(message, f"Не удалось сохранить глоссарий: {exc}")
+                await safe_call(bot.reply_to, message, f"Не удалось сохранить глоссарий: {exc}")
                 return
-            await bot.reply_to(message, f"🗑 Категория «{category}» удалена.")
+            await safe_call(bot.reply_to, message, f"🗑 Категория «{category}» удалена.")
         elif command == "addterm":
             if "=" not in arguments:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     "Формат: /addterm японский = русский или "
                     "/addterm [Категория] японский = русский",
@@ -536,7 +598,7 @@ async def main() -> None:
             translation = translation.strip()
             category_match = re.match(r"^\[([^\]]+)\]\s*(.+)$", term_part)
             if term_part.startswith("[") and category_match is None:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     "Формат: /addterm [Категория] японский = русский",
                 )
@@ -545,13 +607,13 @@ async def main() -> None:
                 category = category_match.group(1).strip()
                 term = category_match.group(2).strip()
                 if not term or not translation:
-                    await bot.reply_to(
+                    await safe_call(bot.reply_to,
                         message,
                         "Укажи японский термин и перевод.",
                     )
                     return
                 if category not in glossary:
-                    await bot.reply_to(
+                    await safe_call(bot.reply_to,
                         message,
                         f"Категория «{category}» не найдена. "
                         f"Доступные категории: {', '.join(glossary)}",
@@ -567,12 +629,12 @@ async def main() -> None:
                     _save_glossary(updated)
                 except (OSError, ValueError) as exc:
                     logger.exception("Не удалось добавить термин: %s", exc)
-                    await bot.reply_to(
+                    await safe_call(bot.reply_to,
                         message,
                         f"Не удалось сохранить глоссарий: {exc}",
                     )
                     return
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     f"✅ Добавлено в категорию «{category}»: "
                     f"{term} — {translation}",
@@ -581,10 +643,10 @@ async def main() -> None:
 
             term = term_part
             if not term or not translation:
-                await bot.reply_to(message, "Укажи японский термин и перевод.")
+                await safe_call(bot.reply_to, message, "Укажи японский термин и перевод.")
                 return
             if not glossary:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     "Сначала создайте категорию командой /addcat.",
                 )
@@ -608,7 +670,7 @@ async def main() -> None:
                 for index, category in enumerate(categories)
             ]
             _add_buttons_in_rows(markup, buttons)
-            await bot.reply_to(
+            await safe_call(bot.reply_to,
                 message,
                 f"Выбери категорию для «{term} — {translation}»:",
                 reply_markup=markup,
@@ -616,7 +678,7 @@ async def main() -> None:
         elif command == "delterm":
             term = arguments.strip()
             if not term:
-                await bot.reply_to(message, "Укажи японский термин: /delterm 呪具")
+                await safe_call(bot.reply_to, message, "Укажи японский термин: /delterm 呪具")
                 return
             removed_from = [
                 (category, terms[term])
@@ -624,7 +686,7 @@ async def main() -> None:
                 if term in terms
             ]
             if not removed_from:
-                await bot.reply_to(
+                await safe_call(bot.reply_to,
                     message,
                     f"Термин «{term}» не найден в глоссарии.",
                 )
@@ -638,13 +700,13 @@ async def main() -> None:
                 _save_glossary(updated)
             except (OSError, ValueError) as exc:
                 logger.exception("Не удалось удалить термин: %s", exc)
-                await bot.reply_to(message, f"Не удалось сохранить глоссарий: {exc}")
+                await safe_call(bot.reply_to, message, f"Не удалось сохранить глоссарий: {exc}")
                 return
             removal_lines = "\n".join(
                 f"• «{category}»: {term} — {translation}"
                 for category, translation in removed_from
             )
-            await bot.reply_to(
+            await safe_call(bot.reply_to,
                 message,
                 f"🗑 Удалено из глоссария:\n{removal_lines}",
             )
@@ -653,7 +715,7 @@ async def main() -> None:
                 message.from_user.id,
                 arguments.strip(),
             )
-            await bot.reply_to(
+            await safe_call(bot.reply_to,
                 message,
                 "Выбери категорию глоссария:",
                 reply_markup=_category_menu_markup(session_id),
@@ -661,7 +723,7 @@ async def main() -> None:
         elif command == "find":
             query = arguments.strip()
             if not query:
-                await bot.reply_to(message, "Укажи запрос: /find техника")
+                await safe_call(bot.reply_to, message, "Укажи запрос: /find техника")
                 return
             matches = _filter_glossary(query)
             text = (
@@ -672,7 +734,7 @@ async def main() -> None:
                 if matches
                 else "Совпадений нет."
             )
-            await bot.reply_to(message, _fit_message(text))
+            await safe_call(bot.reply_to, message, _fit_message(text))
         elif command == "deep":
             await process_deep_request(message)
         elif command in {"help", "start"}:
@@ -694,7 +756,7 @@ async def main() -> None:
                 "командой /deep (либо /deep@имя_бота) на фото или текст, "
                 "либо напиши текст после команды."
             )
-            await bot.reply_to(message, help_text)
+            await safe_call(bot.reply_to, message, help_text)
 
     @bot.callback_query_handler(
         func=lambda call: bool(
@@ -768,7 +830,7 @@ async def main() -> None:
                     )
                     return
                 pending_addterms.pop(owner_id, None)
-                await bot.edit_message_text(
+                await safe_call(bot.edit_message_text,
                     f"✅ Добавлено в категорию «{category}»: "
                     f"{term} — {translation}",
                     chat_id=call.message.chat.id,
@@ -809,7 +871,8 @@ async def main() -> None:
             elif action == "gloss_grid":
                 page = int(parts[2])
                 markup = _page_grid(session_id, page)
-                await bot.edit_message_reply_markup(
+                await safe_call(
+                    bot.edit_message_reply_markup,
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
                     reply_markup=markup,
@@ -818,7 +881,7 @@ async def main() -> None:
                 return
             elif action == "gloss_back":
                 markup = _category_menu_markup(session_id)
-                await bot.edit_message_text(
+                await safe_call(bot.edit_message_text,
                     "Выбери категорию глоссария:",
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
@@ -828,7 +891,7 @@ async def main() -> None:
                 return
             elif action == "gloss_close":
                 list_sessions.pop(session_id, None)
-                await bot.delete_message(
+                await safe_delete(
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
                 )
@@ -841,7 +904,7 @@ async def main() -> None:
             await _reject_callback(call, "Некорректная кнопка меню.")
             return
 
-        await bot.edit_message_text(
+        await safe_call(bot.edit_message_text,
             text,
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,

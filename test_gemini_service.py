@@ -1,11 +1,13 @@
+import asyncio
 import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 from telebot import asyncio_helper
 
 import bot
@@ -282,6 +284,48 @@ class BotCommandTests(unittest.TestCase):
         self.assertFalse(
             bot._mentions_bot("переведи это @MangaBotExtra", "mangabot")
         )
+
+
+class SafeCallTests(unittest.TestCase):
+    def test_retries_aiohttp_proxy_error_then_returns_result(self):
+        async def run_test():
+            operation = AsyncMock(
+                side_effect=[aiohttp.ClientError("proxy connection reset"), "ok"]
+            )
+            with patch.object(bot.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+                result = await bot.safe_call(operation, "argument", delay=0.25)
+
+            self.assertEqual(result, "ok")
+            self.assertEqual(operation.await_count, 2)
+            sleep.assert_awaited_once_with(0.25)
+
+        asyncio.run(run_test())
+
+    def test_retries_request_timeout_exception(self):
+        async def run_test():
+            operation = AsyncMock(
+                side_effect=[RuntimeError("RequestTimeout"), "delivered"]
+            )
+            with patch.object(bot.asyncio, "sleep", new_callable=AsyncMock):
+                result = await bot.safe_call(operation)
+
+            self.assertEqual(result, "delivered")
+            self.assertEqual(operation.await_count, 2)
+
+        asyncio.run(run_test())
+
+    def test_non_network_error_is_not_retried(self):
+        async def run_test():
+            operation = AsyncMock(side_effect=ValueError("invalid payload"))
+            with self.assertRaisesRegex(ValueError, "invalid payload"):
+                await bot.safe_call(operation)
+            operation.assert_awaited_once()
+
+        asyncio.run(run_test())
+
+    def test_timeout_constants_are_configured(self):
+        self.assertEqual(asyncio_helper.REQUEST_TIMEOUT, 30)
+        self.assertEqual(asyncio_helper.READ_TIMEOUT, 30)
 
 
 if __name__ == "__main__":
